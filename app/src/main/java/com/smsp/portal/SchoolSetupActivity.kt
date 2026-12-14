@@ -1,5 +1,6 @@
 package com.smsp.portal
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -9,12 +10,12 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import kotlin.concurrent.thread
 
 class SchoolSetupActivity : AppCompatActivity() {
 
@@ -34,8 +35,10 @@ class SchoolSetupActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var retryBtn: Button
     private lateinit var continueBtn: Button
+    private lateinit var loaderWebView: WebView
     private var selectedSchool: SchoolItem? = null
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -138,6 +141,22 @@ class SchoolSetupActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
+        // Hidden WebView solves host anti-bot JS cookies before reading JSON
+        loaderWebView = WebView(this).apply {
+            visibility = View.GONE
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+
+        loaderWebView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript("document.body.innerText") { rawResult ->
+                    parseSchoolResponse(rawResult)
+                }
+            }
+        }
+
         val listParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ).apply { setMargins(0, 20, 0, 24) }
@@ -148,6 +167,7 @@ class SchoolSetupActivity : AppCompatActivity() {
         root.addView(searchInput)
         root.addView(statusText)
         root.addView(retryBtn)
+        root.addView(loaderWebView)
         root.addView(listView, listParams)
         root.addView(continueBtn)
 
@@ -161,50 +181,56 @@ class SchoolSetupActivity : AppCompatActivity() {
         retryBtn.visibility = View.GONE
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val currentBase = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
+        val currentBase = (prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL)
+            ?: DEFAULT_BASE_URL).trimEnd('/')
 
-        thread {
-            try {
-                val conn = (URL("$currentBase/schools_list.php").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 10000
-                    instanceFollowRedirects = true
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(body)
+        loaderWebView.loadUrl("$currentBase/schools_list.php")
+    }
 
-                val liveBase = json.optString("base_url", "").trimEnd('/')
-                if (liveBase.startsWith("http")) {
-                    prefs.edit().putString(KEY_BASE_URL, liveBase).apply()
-                }
-
-                val arr = json.getJSONArray("schools")
-                val loaded = mutableListOf<SchoolItem>()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    loaded.add(
-                        SchoolItem(
-                            id = obj.getInt("id"),
-                            name = obj.getString("name"),
-                            address = obj.optString("address", "")
-                        )
-                    )
-                }
-
-                runOnUiThread {
-                    allSchools.clear()
-                    allSchools.addAll(loaded)
-                    statusText.visibility = if (loaded.isEmpty()) View.VISIBLE else View.GONE
-                    if (loaded.isEmpty()) statusText.text = "No active schools found."
-                    filterList("")
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
+    private fun parseSchoolResponse(rawJsString: String?) {
+        if (rawJsString == null || rawJsString == "null") return
+        try {
+            // Unquote JavaScript string returned by evaluateJavascript
+            val unquoted = JSONObject("{\"v\":$rawJsString}").getString("v").trim()
+            if (!unquoted.startsWith("{")) {
+                // Still on anti-bot challenge redirect or HTML error page
+                if (unquoted.contains("Fatal error") || unquoted.contains("500") || unquoted.contains("404")) {
                     statusText.visibility = View.VISIBLE
-                    statusText.text = "Could not load school list. Check your internet connection."
+                    statusText.text = "Server error on schools_list.php. Check PHP file."
                     retryBtn.visibility = View.VISIBLE
                 }
+                return
             }
+
+            val json = JSONObject(unquoted)
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val liveBase = json.optString("base_url", "").trimEnd('/')
+            if (liveBase.startsWith("http")) {
+                prefs.edit().putString(KEY_BASE_URL, liveBase).apply()
+            }
+
+            val arr = json.getJSONArray("schools")
+            val loaded = mutableListOf<SchoolItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                loaded.add(
+                    SchoolItem(
+                        id = obj.getInt("id"),
+                        name = obj.getString("name"),
+                        address = obj.optString("address", "")
+                    )
+                )
+            }
+
+            allSchools.clear()
+            allSchools.addAll(loaded)
+            statusText.visibility = if (loaded.isEmpty()) View.VISIBLE else View.GONE
+            if (loaded.isEmpty()) statusText.text = "No active schools found."
+            filterList("")
+        } catch (e: Exception) {
+            statusText.visibility = View.VISIBLE
+            statusText.text = "Could not load school list: ${e.message}"
+            retryBtn.visibility = View.VISIBLE
         }
     }
 
